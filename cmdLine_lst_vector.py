@@ -43,6 +43,8 @@ from PIL import Image
 from PyPIX_IO import EDFStack # Import EDFStack for EDF stack handling
 import logging
 from logging.handlers import RotatingFileHandler
+import csv
+
 
 
 LOG_DIR = "logs"
@@ -85,66 +87,47 @@ class AGLAEfunction(object):
         
     @staticmethod
     def binning(data, bin_x = 2, bin_y = 2):
-        """Bin the data into specified bins.
-        Parameters:
-        data (Numpy array-like): The input data to be binned.
-        bins (int ): If an integer, the number of pixels to bin together. Default is 2.
-        Returns:
-        tuple: numpy containing:
-                - binned_data: The binned data. """
-        N0, N1, N2 = data.shape
-        # Vérification que les dimensions 0 et 1 sont divisibles par 2
-        #assert N0 % 2 == 0 and N1 % 2 == 0
-        # Reshape pour grouper par 2 sur les deux premiers axes
-        Data_reshaped = data.reshape(N0//bin_x, bin_x, N1//bin_y, bin_y, N2)
-        # Agrégation par moyenne sur les axes regroupés
-        Data_grouped = Data_reshaped.sum(axis=(1,3))
-
-        return Data_grouped
+        """Somme les pixels par blocs de bin_y (lignes) x bin_x (colonnes).
+        data : numpy (Y, X, canaux) -> axe 0 = Y, axe 1 = X.
+        Si Y ou X n'est pas divisible par le facteur, les dernières lignes/colonnes sont ignorées."""
+        n_y, n_x, n_ch = data.shape
+        n_y_bin, n_x_bin = n_y // bin_y, n_x // bin_x
+        if n_y % bin_y or n_x % bin_x:
+            log.warning("Binning X%s Y%s : taille (Y=%s, X=%s) non divisible, %s ligne(s) et %s colonne(s) ignorée(s)",
+                        bin_x, bin_y, n_y, n_x, n_y % bin_y, n_x % bin_x)
+        data = data[:n_y_bin * bin_y, :n_x_bin * bin_x, :]
+        data_reshaped = data.reshape(n_y_bin, bin_y, n_x_bin, bin_x, n_ch)
+        return data_reshaped.sum(axis=(1, 3), dtype=np.uint32)
 
     @staticmethod
-    def write_hdf5_metadata(Path_lst, dict_glob_metadata):
-        """Write metadata to an HDF5 file."""
-        # f = h5py.File('./Data/ReadLst_GZIP.hdf5', 'w')
-        head_tail = os.path.split(Path_lst)# Split le Path et le fichier
-        destfile = head_tail[1].split(".")
-        newdestfile = destfile[0] + ".hdf5"
-        iba_para = False
-   
-        if destfile[1] == 'lst':
-            newdestfile = destfile[0] + ".hdf5"
+    def map_hdf5_filename(path_lst, bin_x=1, bin_y=1):
+        """Chemin du fichier HDF5 des cartes : 'nom.hdf5' ou 'nom_X2_Y2.hdf5' si binning."""
+        root = os.path.splitext(path_lst)[0]
+        if bin_x > 1 or bin_y > 1:
+            return root + "_X" + str(bin_x) + "_Y" + str(bin_y) + ".hdf5"
+        return root + ".hdf5"
 
-        newdestfile1 =  os.path.join(head_tail[0], newdestfile)
+    @staticmethod
+    def write_hdf5_metadata(Path_lst, dict_glob_metadata, bin_x=1, bin_y=1):
+        """Write metadata to an HDF5 file (le même fichier que les cartes)."""
+        newdestfile1 = AGLAEfunction.map_hdf5_filename(Path_lst, bin_x, bin_y)
 
-        # print(newdestfile)
-        try:
-            f = h5py.File(newdestfile1, 'a')
-        except:
-             f = h5py.File(newdestfile1, 'w')
-        
-        try:
-            del f["Experimental parameters"]
-        except:
-            pass
-        try:
-            del f["stack/detector"]
-        except:
-            pass
-        iba_para = True
-        
-        if iba_para == True:
+        with h5py.File(newdestfile1, 'a') as f:
+            for old_group in ("Experimental parameters", "stack/detector"):
+                if old_group in f:
+                    del f[old_group]
             root = f['/']
             for exp_attr in dict_glob_metadata:
                 root.attrs[exp_attr] = dict_glob_metadata[exp_attr]
 
     @staticmethod
-    def ibil_To_hdf5(path_edf, detname, path_lst, adc_metadata_arr):
+    def ibil_To_hdf5(path_edf, detname, path_lst, adc_metadata_arr, bin_x=1, bin_y=1):
         """Write data to HDF5 file from a .edf file."""
         metadata_one_adc= adc_metadata_arr[12]  # Assuming 12 is the index for IBIL metadata
         #edfout = EdfFile(edfpath)
         stack = EDFStack.EDFStack()
         stack.loadIndexedStack(path_edf)
-        AGLAEfunction.feed_hdf5_map(stack.data, path_lst, "IBIL", 0, bin_factor_x=2, bin_factor_y=2, dict_metadata_one_adc=metadata_one_adc)
+        AGLAEfunction.feed_hdf5_map(stack.data, path_lst, "IBIL", 0, bin_factor_x=bin_x, bin_factor_y=bin_y, dict_metadata_one_adc=metadata_one_adc)
    
 
     @staticmethod
@@ -304,40 +287,45 @@ class AGLAEfunction(object):
         hdf.close()
 
     @staticmethod
-    def feed_hdf5_map(mydata, Pathlst, detector, num_scan_y, bin_factor_x = 1,bin_factor_y = 1,dict_metadata_one_adc = {}):
-        """Write data to HDF5 file from a .lst file."""
-        destfile = Pathlst.split(".")
-        
-
-        #z = int(mydata.shape[0]/2)
-       # mydata_ag =mydata.reshape((z, mydata.shape[1], mydata.shape[2])).sum (axis=0) 
+    def feed_hdf5_map(mydata, Pathlst, detector, num_scan_y, bin_factor_x = 1,bin_factor_y = 1,dict_metadata_one_adc = None):
+        """Ecrit (passe 0) ou ajoute (passes suivantes) la passe num_scan_y dans le dataset '<detector>/maps'.
+        Si le détecteur n'a pas été écrit aux passes précédentes (aucun coup), les lignes manquantes
+        sont remplies de zéros pour garder l'alignement Y."""
+        if dict_metadata_one_adc is None:
+            dict_metadata_one_adc = {}
         if bin_factor_x > 1 or bin_factor_y > 1:
            mydata = AGLAEfunction.binning(data= mydata, bin_x= bin_factor_x, bin_y= bin_factor_y)
-           newdestfile = destfile[0] + "_X" + str(bin_factor_x) + "_Y" + str(bin_factor_y) + ".hdf5"
-        else:
-            newdestfile = destfile[0] + ".hdf5"
+        newdestfile = AGLAEfunction.map_hdf5_filename(Pathlst, bin_factor_x, bin_factor_y)
+
+        nb_rows = mydata.shape[0]
+        rows_before = num_scan_y * nb_rows  # lignes déjà écrites par les passes précédentes
 
         with h5py.File(newdestfile, 'a') as h5file:
-            #group_name = 'data' + str(num_det) + "_" + detector  # "data"
-            group_name = detector  # "data"
+            group_name = detector
+            dset = h5file.get(f'{group_name}/maps')
 
-            if num_scan_y != 0:
-                    nxData = h5file[f'{group_name}/maps']
-                    #nxData = h5file[f'{group_name}']
-                    nxData.resize((nxData.shape[0] + mydata.shape[0],nxData.shape[1] ,nxData.shape[2]))
-                    nxData[-mydata.shape[0]:,0:, :] = mydata
- 
+            append_ok = (num_scan_y != 0 and dset is not None
+                         and dset.shape[1:] == mydata.shape[1:]
+                         and dset.shape[0] <= rows_before)
+            if append_ok:
+                if dset.shape[0] < rows_before:
+                    log.warning("%s : passe(s) précédente(s) sans coups, %s ligne(s) remplie(s) de zéros",
+                                detector, rows_before - dset.shape[0])
+                dset.resize(rows_before + nb_rows, axis=0)  # zone ajoutée = fillvalue 0
+                dset[rows_before:, :, :] = mydata
             else:
-                    try:
-                        del h5file[f'{group_name}']
-                    except Exception:
-                        pass
-                    nxData = h5file.require_group(f'{group_name}')
-                    dset = nxData.require_dataset('maps', data = mydata, shape =mydata.shape, dtype=np.uint32, maxshape=(None,None,None), chunks=True, compression="gzip",compression_opts=4)
-                    for exp_attr in dict_metadata_one_adc:
-                        dset.attrs[exp_attr] = dict_metadata_one_adc[exp_attr]
-                    
-        # h5file.close() Avec le with, le fichier est automatiquement fermé après la fin du bloc
+                if num_scan_y != 0:
+                    log.warning("%s : absent des passes 0..%s, lignes précédentes remplies de zéros",
+                                detector, num_scan_y - 1)
+                if group_name in h5file:
+                    del h5file[group_name]  # dataset d'un ancien traitement
+                grp = h5file.require_group(group_name)
+                dset = grp.create_dataset('maps', shape=(rows_before + nb_rows,) + mydata.shape[1:],
+                                          dtype=np.uint32, maxshape=(None, None, None), chunks=True,
+                                          compression="gzip", compression_opts=4, fillvalue=0)
+                dset[rows_before:, :, :] = mydata
+                for exp_attr in dict_metadata_one_adc:
+                    dset.attrs[exp_attr] = dict_metadata_one_adc[exp_attr]
 
 
     # def feed_hdf5_map(mydata, Pathlst, detector, num_scan_y, dict_metadata_one_adc):
@@ -397,37 +385,29 @@ class AGLAEfunction(object):
         return ibil_folder_founded,"none"
 
     @staticmethod
-    def create_combined_pixe(cube_one_pass_pixe,pathlst,num_pass_y,bin_factor_x=1,bin_factor_y=1,_dict_adc_metadata_arr={}):
-        """Create combined PIXE data from multiple detectors."""
-        detectors = [134,13,14,34] #"1+3+4","3+4","1+4","1+3"]
-        metadata_one_adc = {}
-        for num_det in detectors:
-     
-            if num_det == 1234:
-                data = cube_one_pass_pixe[0] + cube_one_pass_pixe[1] + cube_one_pass_pixe[2] + cube_one_pass_pixe[3]
-                metadata_one_adc = _dict_adc_metadata_arr[0]
-            elif num_det == 134:
-                data = cube_one_pass_pixe[0] + cube_one_pass_pixe[2] + cube_one_pass_pixe[3]
-                metadata_one_adc = _dict_adc_metadata_arr[0]
-            elif num_det == 12:
-                data = cube_one_pass_pixe[0] + cube_one_pass_pixe[1]
-                metadata_one_adc = _dict_adc_metadata_arr[0]
-            elif num_det == 34:
-                data = cube_one_pass_pixe[2] + cube_one_pass_pixe[3]
-                metadata_one_adc = _dict_adc_metadata_arr[2]
-            elif num_det == 14:
-                data = cube_one_pass_pixe[0] + cube_one_pass_pixe[1] + cube_one_pass_pixe[2]
-                metadata_one_adc = _dict_adc_metadata_arr[0]
-            elif num_det == 123:
-                data = cube_one_pass_pixe[0] + cube_one_pass_pixe[1] + cube_one_pass_pixe[2]
-                metadata_one_adc = _dict_adc_metadata_arr[0]
-            
+    def create_combined_pixe(cube_one_pass_pixe,pathlst,num_pass_y,bin_factor_x=1,bin_factor_y=1,_dict_adc_metadata_arr=None,written=None):
+        """Create combined PIXE data from multiple detectors.
+        Index du cube PIXE : 0=X1, 1=X2, 2=X3, 3=X4, 4=X0.
+        written : ensemble des détecteurs déjà écrits (mis à jour ici)."""
+        if written is None:
+            written = set()
+        # num_det -> (index des cubes à sommer, index de l'ADC dont on reprend les métadonnées)
+        combinaisons = {
+            134: ([0, 2, 3], 0),  # X1+X3+X4
+            13:  ([0, 2], 0),     # X1+X3
+            14:  ([0, 3], 0),     # X1+X4
+            34:  ([2, 3], 2),     # X3+X4
+        }
+        for num_det, (indices, idx_meta) in combinaisons.items():
+            data = cube_one_pass_pixe[indices[0]].copy()
+            for i in indices[1:]:
+                data += cube_one_pass_pixe[i]
+            metadata_one_adc = _dict_adc_metadata_arr[idx_meta] if _dict_adc_metadata_arr is not None else {}
+
             detector_name = ret_adc_name(num_det)
-            mysum1 = np.sum(data, axis=0)    # Somme des lignes
-            mysum1 = np.sum(mysum1, axis=0)  # Somme des lignes
-            mysum1 = np.sum(mysum1, axis=0)  # Somme des lignes
-            if mysum1 > 0:
+            if data.any() or detector_name in written:
                 AGLAEfunction.feed_hdf5_map(data, pathlst,  detector_name, num_pass_y,bin_factor_x=bin_factor_x, bin_factor_y=bin_factor_y, dict_metadata_one_adc=metadata_one_adc)
+                written.add(detector_name)
         # f = h5py.File('./Data/ReadLst_GZIP.hdf5', 'w')
       
     @staticmethod
@@ -525,7 +505,7 @@ class AGLAEfunction(object):
         adc_readed = np.array([0,0,0,0,0,0,0,0,0,0,0,0],dtype=bool)
         head_tail = os.path.split(pathlst)  # Split le Path et le fichier
         root_text = os.path.splitext(head_tail[1])  # Split le fichier et ext
-        dict_adc_metadata_arr = np.full((20), {})
+        dict_adc_metadata_arr = [{} for _ in range(20)]  # un dict distinct par ADC (np.full partagerait le même dict)
         dict_metadata_global = {}
         dict_metadata= {}
         toto = []
@@ -900,32 +880,21 @@ class AGLAEfunction(object):
             return conditionXY      
 
     def read_indice_max_x(croissant,coord_x,included_x):
-            """Recherche la derniere valeur de X du tableau en Input"""
-            indice_x_max = np.where(coord_x == included_x)
-            len_x_max = len(np.shape(indice_x_max[0]))
-           
-            if len_x_max < 1: #Pas ce X dans le Dataarray , faisceau OFF ?"
-
-                while len_x_max < 1:
-                    if croissant == True:
-                        included_x -=1
-                    else:
-                        included_x +=1
-                    indice_x_max = np.where(coord_x == included_x)
-                    len_x_max = len(np.shape(indice_x_max[0]))    
-
-            if croissant == True:
-                try:
-                    indice_x_last = indice_x_max[0][-1]
-                except:
-                    indice_x_last = indice_x_max[-1]
+            """Indice du dernier événement de la colonne included_x.
+            Si cette colonne est absente (faisceau OFF ?), prend la colonne la plus proche
+            déjà balayée : X < included_x en croissant, X > included_x en décroissant.
+            Retourne -1 si aucune colonne déjà balayée n'est présente."""
+            if croissant:
+                candidats = coord_x[coord_x <= included_x]
+                if len(candidats) == 0:
+                    return -1
+                x_trouve = candidats.max()
             else:
-                try:
-                    indice_x_last = indice_x_max[0][-1]
-                except:
-                    indice_x_last = indice_x_max[-1]
-           
-            return indice_x_last
+                candidats = coord_x[coord_x >= included_x]
+                if len(candidats) == 0:
+                    return -1
+                x_trouve = candidats.min()
+            return int(np.nonzero(coord_x == x_trouve)[0][-1])
         
     
     def read_min_x(coord_x, croissant, previous_last_x):
@@ -958,14 +927,12 @@ class AGLAEfunction(object):
         return first_x_value
 
     def read_max_indice_change_colonne(coord_y,y_scan_total):
-        """Recherche la derniere valeur de Y du tableau en Input"""
-        fin_ligne = False
-        indice_y_last = np.where(coord_y > y_scan_total)  # recherche les val de la dernier colonne
-        if len(indice_y_last[0]) < 50:
-            fin_ligne = True
-            indice_last = 0
-        indice_last = indice_y_last[0][0] - 1
-        return indice_last
+        """Indice du dernier événement de la passe courante (avant le premier Y > y_scan_total).
+        Si cet ADC n'a aucun événement de la passe suivante dans le bloc, tout le bloc appartient à la passe courante."""
+        indice_y_last = np.nonzero(coord_y > y_scan_total)[0]  # événements de la passe suivante
+        if len(indice_y_last) == 0:
+            return len(coord_y) - 1
+        return int(indice_y_last[0]) - 1
 
 
     def get_colums_range(croissant,first_x_value,last_x_value):
@@ -1008,28 +975,21 @@ class AGLAEfunction(object):
     
 
     def clean_coord(sizeX,sizeY,coord_x,coord_y,b_previous_find_x,previous_find_x):
-        """Nettoie les coordonnées X et Y en fonction de la taille de la cartographie et des valeurs précédemment trouvées."""
-        error_y =False
+        """Nettoie les coordonnées X et Y en fonction de la taille de la cartographie et des valeurs précédemment trouvées.
+        Supprime les événements avec X hors carte, et ceux de la colonne déjà traitée (previous_find_x).
+        Retourne aussi `keep` : masque booléen des événements conservés. Il faut l'appliquer à tout tableau
+        aligné sur coord_x (ex. colonnes de indice_val_to_read), sinon les valeurs ADC sont décalées."""
         max_size_x = ret_range_bytes(sizeX - 1)
         max_size_y = ret_range_bytes(sizeY - 1)
+        error_y = np.count_nonzero(coord_y) < 100
         coord_x = coord_x & max_size_x  # & binaire pour masquer bits > max_size à 0
-        c1 = coord_y
-        c1 = c1[c1 != 0]
-        
-        if len(c1) < 100:
-            error_y = True
-        coord_y = coord_y & max_size_y 
+        coord_y = coord_y & max_size_y
 
-        # Met des -1 aux coord X et Y > valeur de la carto
-        val_out_range_x = np.where(coord_x > sizeX - 1)
-        coord_x = np.delete(coord_x, val_out_range_x)
-        coord_y = np.delete(coord_y, val_out_range_x)
+        keep = coord_x <= sizeX - 1                # X hors de la carto
         if b_previous_find_x == True:
-            val_out_range_x = np.where(coord_x == previous_find_x)
-            coord_x = np.delete(coord_x, val_out_range_x)
-            coord_y = np.delete(coord_y, val_out_range_x)
-  
-        return coord_x,coord_y,error_y
+            keep &= coord_x != previous_find_x     # colonne déjà traitée dans le bloc précédent
+
+        return coord_x[keep], coord_y[keep], error_y, keep
     
     def all_clean_coord(sizeX,sizeY,coord_x,coord_y):
         """Nettoie les coordonnées X et Y en fonction de la taille de la cartographie."""
@@ -1077,7 +1037,7 @@ class AGLAEfunction(object):
                         coord_x = data_array[indice_val_to_read[ADC_X, :]]  
                         coord_y = data_array[indice_val_to_read[ADC_Y, :]]
                        
-                        coord_x, coord_y,error_y = AGLAEfunction.clean_coord( sizeX, sizeY,coord_x,coord_y,b_previous_find_x,previous_find_x) # del 
+                        coord_x, coord_y,error_y, _ = AGLAEfunction.clean_coord( sizeX, sizeY,coord_x,coord_y,b_previous_find_x,previous_find_x) # del
                         max_val_y_lue,min_val_y_lue = AGLAEfunction.read_min_max_y(coord_y)
 
                         if change_line == False:
@@ -1120,7 +1080,232 @@ class AGLAEfunction(object):
 
         return final_x_found, _1st_x_found,nb_adc_not_found,change_line
 
+    # ------------------------------------------------------------------------------------------------
+    # Décodage LST événement par événement (vectorisé NumPy)
+    # ------------------------------------------------------------------------------------------------
+    # Format d'un événement dans les données binaires (mots de 16 bits, 0xFFFF ignorés) :
+    #   [mot ADC : 1 bit par ADC présent] [0x8000] [valeur de l'ADC de plus petit bit] ... [valeur du plus grand bit]
+    # La valeur de l'ADC b est à : position(0x8000) + nb de bits actifs du mot ADC parmi les bits 0..b
+    # Chaque événement porte ses propres X (COORD_X) et Y (COORD_Y) : pas besoin de chercher les colonnes.
+
+    LST_CHUNK_WORDS = 16_000_000      # mots de 16 bits lus à chaque bloc (32 Mo)
+    PASS_SWITCH_MIN_EVENTS = 1000     # nb d'événements de la passe suivante pour valider un changement de passe
+    ADC_IGNORED = (1, 55)             # ADC jamais extraits (comportement historique : ADC 1 = X2 ignoré)
+    _POPCOUNT16 = np.array([bin(i).count("1") for i in range(1 << 16)], dtype=np.int64)
+
+    @staticmethod
+    def read_lst_data_offset(path_lst):
+        """Position (en octets) du début des données binaires, juste après la ligne [LISTDATA]."""
+        with open(path_lst, "rb") as f:
+            for _ in range(5000):
+                line = f.readline()
+                if not line:
+                    break
+                if line.strip().upper() == b"[LISTDATA]":
+                    return f.tell()
+        raise ValueError(f"[LISTDATA] introuvable dans {path_lst}")
+
+    @staticmethod
+    def accumulate_events(d, s, mask, x, y_local, adc_cube, sizeX):
+        """Ajoute les événements (une seule passe) dans les cubes (Y, X, canaux) de chaque ADC.
+        d : données ; s : position des 0x8000 ; mask : mot ADC ; x, y_local : coordonnées dans la passe."""
+        popcount = AGLAEfunction._POPCOUNT16
+        for adc, cube in adc_cube.items():
+            has = ((mask >> adc) & 1).astype(bool)
+            if not has.any():
+                continue
+            nch = cube.shape[2]
+            pos = s[has] + popcount[mask[has] & ((2 << adc) - 1)]
+            ch = d[pos].astype(np.int64) & (nch - 1)
+            keep = ch != 0  # canal 0 ignoré (comme l'ancien code)
+            lin = (y_local[has][keep] * sizeX + x[has][keep]) * nch + ch[keep]
+            flat = cube.reshape(-1)
+            np.add(flat, np.bincount(lin, minlength=flat.size), out=flat, casting="unsafe")
+
     def extract_lst_vector(path_lst:str, dict_para_global:dict,_dict_adc_metadata_arr:dict,bin_x:int,bin_y:int):
+        """Lit le LST et écrit les cartes (Y, X, canaux) de chaque ADC dans le HDF5, passe par passe.
+
+        - Les données sont lues par blocs ; le dernier événement d'un bloc (peut-être incomplet) est relu au bloc suivant.
+        - Chaque événement est placé dans le pixel donné par ses propres X / Y (sens de balayage indifférent).
+        - Evénements rejetés : X ou Y hors carte, Y d'une passe déjà écrite, pics isolés de Y vers une passe future.
+        - Changement de passe : quand les événements suivants restent dans une passe supérieure
+          (au moins PASS_SWITCH_MIN_EVENTS), la passe courante est écrite dans le HDF5.
+        """
+        t_start = perf_counter()
+        log.info("start reading lst file : %s ", path_lst)
+        _dict_channel_adc,_dict_config_mpawin_adc,_dict_combined_adc = read_cfg_adc(resource_path("config_lst2hdf5.ini"))
+        log.info("adc channel config readed : %s ",_dict_channel_adc)
+
+        ADC_X = ADC_Y = None
+        array_adc = []
+        for key, value in _dict_config_mpawin_adc.items():
+            if str.upper(value) == "COORD_X":
+                ADC_X = int(key)
+            elif str.upper(value) == "COORD_Y":
+                ADC_Y = int(key)
+            elif str.upper(value) != "OFF":
+                array_adc.append(int(key))
+        if ADC_X is None or ADC_Y is None:
+            raise ValueError("COORD_X et COORD_Y doivent être définis dans [CFG_MPAWIN]")
+
+        # --- Géométrie de la carto
+        sizeX = int(int(dict_para_global['map size x (um)']) / int(dict_para_global['pixel size x (um)']))
+        sizeY = int(int(dict_para_global['map size y (um)']) / int(dict_para_global['pixel size y (um)']))
+        pensize = int(dict_para_global["pen size (um)"])
+        if pensize > 0:
+            nb_pass_y = max(1, int(sizeY / (pensize / int(dict_para_global["pixel size y (um)"]))))
+        else:
+            nb_pass_y = 1
+        nb_column = int(sizeY / nb_pass_y)   # nb de lignes Y par passe
+        print("map size = ", sizeX, "x", sizeY, " passes:", nb_pass_y, " lignes/passe:", nb_column)
+        log.info(" Map size X : %s, Map size Y : %s, passes : %s, lignes/passe : %s", sizeX, sizeY, nb_pass_y, nb_column)
+
+        # --- Cubes d'une passe (même organisation que l'ancien code, utilisée par create_combined_pixe)
+        nbcanaux_pixe = int(_dict_channel_adc['pixe'])
+        nbcanaux_rbs = int(_dict_channel_adc['rbs'])
+        nbcanaux_gamma20 = int(_dict_channel_adc['gamma20'])
+        nbcanaux_gamma70 = int(_dict_channel_adc['gamma70'])
+        cube_pixe = np.zeros((5, nb_column, sizeX, nbcanaux_pixe), dtype=np.uint32)   # X1, X2, X3, X4, X0
+        cube_rbs = np.zeros((3, nb_column, sizeX, nbcanaux_rbs), dtype=np.uint32)     # RBS, RBS135, RBS150
+        cube_gamma20 = np.zeros((nb_column, sizeX, nbcanaux_gamma20), dtype=np.uint32)
+        cube_gamma70 = np.zeros((nb_column, sizeX, nbcanaux_gamma70), dtype=np.uint32)
+
+        adc_cube = {}  # ADC -> cube de la passe
+        for adc in array_adc:
+            if adc in AGLAEfunction.ADC_IGNORED:
+                continue
+            if adc <= 4:
+                adc_cube[adc] = cube_pixe[adc]
+            elif adc <= 7:
+                adc_cube[adc] = cube_rbs[adc - 5]
+            elif adc == 10:
+                adc_cube[adc] = cube_gamma20
+            elif adc == 11:
+                adc_cube[adc] = cube_gamma70
+            else:
+                log.warning("ADC %s non géré : ignoré", adc)
+        print("ADC used :", sorted(adc_cube))
+
+        detectors_written = set()  # détecteurs déjà écrits (écrits ensuite à chaque passe, même à zéro)
+
+        def write_pass(num_pass):
+            """Ecrit la passe dans le HDF5 puis remet les cubes à zéro."""
+            for adc, cube in adc_cube.items():
+                detector = ret_adc_name(adc)
+                if cube.any() or detector in detectors_written:
+                    AGLAEfunction.feed_hdf5_map(cube, path_lst, detector, num_pass, bin_factor_x=bin_x, bin_factor_y=bin_y,
+                                                dict_metadata_one_adc=_dict_adc_metadata_arr[adc])
+                    detectors_written.add(detector)
+            AGLAEfunction.create_combined_pixe(cube_pixe, path_lst, num_pass, bin_factor_x=bin_x, bin_factor_y=bin_y,
+                                               _dict_adc_metadata_arr=_dict_adc_metadata_arr, written=detectors_written)
+            for c in (cube_pixe, cube_rbs, cube_gamma20, cube_gamma70):
+                c.fill(0)
+
+        # --- Lecture des données
+        popcount = AGLAEfunction._POPCOUNT16
+        max_x = ret_range_bytes(sizeX - 1)
+        max_y = ret_range_bytes(sizeY - 1)
+        chunk_words = AGLAEfunction.LST_CHUNK_WORDS
+        data_offset = AGLAEfunction.read_lst_data_offset(path_lst)
+        size_data = max(1, os.path.getsize(path_lst) - data_offset)
+
+        cur_pass = 0
+        nb_read = 0
+        n_evt = n_evt_out = n_evt_rejected = 0
+        carry = np.empty(0, dtype=np.uint16)
+        print(f"1 // {nb_pass_y}")
+
+        with open(path_lst, "rb") as file_lst:
+            file_lst.seek(data_offset)
+            fin = False
+            while not fin and cur_pass < nb_pass_y:
+                raw = np.fromfile(file_lst, dtype=np.uint16, count=chunk_words)
+                nb_read += 2 * len(raw)
+                fin = len(raw) < chunk_words
+                d = np.concatenate((carry, raw[raw != 0xFFFF]))
+                carry = np.empty(0, dtype=np.uint16)
+
+                # Repère les événements : mot ADC juste avant chaque 0x8000
+                s = np.flatnonzero(d == 0x8000)
+                s = s[s > 0]
+                if not fin and len(s):
+                    carry = d[s[-1] - 1:]   # dernier événement peut-être incomplet -> relu au bloc suivant
+                    s = s[:-1]
+                mask = d[s - 1].astype(np.int64)
+                complete = s + popcount[mask] < len(d)
+                has_xy = ((mask >> ADC_X) & 1).astype(bool) & ((mask >> ADC_Y) & 1).astype(bool)
+                s, mask = s[complete & has_xy], mask[complete & has_xy]
+
+                # Coordonnées de chaque événement
+                x = d[s + popcount[mask & ((2 << ADC_X) - 1)]].astype(np.int64) & max_x
+                y = d[s + popcount[mask & ((2 << ADC_Y) - 1)]].astype(np.int64) & max_y
+                in_map = (x < sizeX) & (y < nb_pass_y * nb_column)
+                n_evt += len(s)
+                n_evt_out += int((~in_map).sum())
+                s, mask, x, y = s[in_map], mask[in_map], x[in_map], y[in_map]
+                p = y // nb_column   # passe de chaque événement
+
+                # Découpe le bloc par passe (les événements sont dans l'ordre du balayage)
+                i0 = 0
+                while True:
+                    pe = p[i0:]
+                    # Point de changement de passe T : sépare au mieux "passe courante avant T" et
+                    # "passe supérieure à partir de T". Un événement isolé (Y aberrant ou en retard),
+                    # d'un côté comme de l'autre, ne déplace pas T.
+                    is_cur = pe == cur_pass
+                    is_ahead = pe > cur_pass
+                    n_ahead = int(is_ahead.sum())
+                    if n_ahead == 0:
+                        T = len(pe)
+                    else:
+                        c_cur = np.concatenate(([0], np.cumsum(is_cur)))       # nb passe courante avant T
+                        c_ahead = np.concatenate(([0], np.cumsum(is_ahead)))   # nb passe supérieure avant T
+                        T = int(np.argmax(c_cur + (n_ahead - c_ahead)))
+
+                    seg = slice(i0, i0 + T)
+                    in_pass = p[seg] == cur_pass
+                    n_evt_rejected += int((~in_pass).sum())
+                    AGLAEfunction.accumulate_events(d, s[seg][in_pass], mask[seg][in_pass], x[seg][in_pass],
+                                                    y[seg][in_pass] - cur_pass * nb_column, adc_cube, sizeX)
+                    if T == len(pe):
+                        break
+                    if len(pe) - T < AGLAEfunction.PASS_SWITCH_MIN_EVENTS and not fin:
+                        carry = d[s[i0 + T] - 1:]   # changement de passe pas encore confirmé : relu au bloc suivant
+                        break
+                    # Nouvelle passe = passe la plus fréquente juste après T
+                    p_next = pe[T:T + 2000]
+                    p_next = p_next[p_next > cur_pass]
+                    if len(p_next) == 0:   # ne restent que des événements de passes déjà écrites
+                        n_evt_rejected += len(pe) - T
+                        break
+                    new_pass = int(np.bincount(p_next).argmax())
+
+                    progress = int(nb_read / size_data * 100)
+                    print(f"progress: {progress} %")
+                    log.info("Line %s / %s written, progress: %s%%", cur_pass, nb_pass_y - 1, progress)
+                    write_pass(cur_pass)
+                    for q in range(cur_pass + 1, new_pass):
+                        log.warning("Passe %s sans événement : écrite à zéro", q)
+                        write_pass(q)
+                    cur_pass = new_pass
+                    print(f"{cur_pass + 1} // {nb_pass_y}")
+                    i0 += T
+
+        if fin:
+            print("\n End LST file found")
+            log.info("End LST file found at read total : %s / %s ", nb_read, size_data)
+        if cur_pass < nb_pass_y:
+            write_pass(cur_pass)   # dernière passe (éventuellement incomplète si l'acquisition a été arrêtée)
+            log.info("Line %s / %s written (last)", cur_pass, nb_pass_y - 1)
+
+        msg = (f"Evénements : {n_evt} | hors carte : {n_evt_out} | rejetés (Y hors passe) : {n_evt_rejected} | "
+               f"passes écrites : {min(cur_pass + 1, nb_pass_y)} / {nb_pass_y} | {perf_counter() - t_start:.1f} s")
+        print(msg)
+        log.info(msg)
+
+    def extract_lst_vector_old(path_lst:str, dict_para_global:dict,_dict_adc_metadata_arr:dict,bin_x:int,bin_y:int):
+        """ANCIENNE version (recherche des colonnes par blocs). Gardée temporairement pour comparaison
+        avec extract_lst_vector sur des fichiers LST de mauvaise qualité."""
         pathlst1 = path_lst
         log.info("start reading lst file : %s ", path_lst)
         _dict_channel_adc,_dict_config_mpawin_adc,_dict_combined_adc = read_cfg_adc(resource_path("config_lst2hdf5.ini"))
@@ -1145,8 +1330,7 @@ class AGLAEfunction(object):
         header1 = list()
         sizeX = 1
         sizeY = 1
-        bin_x=2
-        bin_y=2
+        detectors_written = set()  # détecteurs déjà écrits dans le HDF5 (pour garder l'alignement Y)
 
         #print(path_lst)
         print("map size = ",dict_para_global['map size x (um)'], dict_para_global['map size y (um)'])
@@ -1356,7 +1540,7 @@ class AGLAEfunction(object):
                         
                         if num_line_adc == 1 or num_line_adc == 8 or num_line_adc == 9 or num_line_adc == 55: continue
 
-                        switcher = {5: nbcanaux_pixe, 0: nbcanaux_pixe, 1: nbcanaux_pixe, 2: nbcanaux_pixe, 3: nbcanaux_pixe, 4: nbcanaux_pixe, 80: nbcanaux_pixe, 81: nbcanaux_pixe,
+                        switcher = {5: nbcanaux_rbs, 0: nbcanaux_pixe, 1: nbcanaux_pixe, 2: nbcanaux_pixe, 3: nbcanaux_pixe, 4: nbcanaux_pixe, 80: nbcanaux_pixe, 81: nbcanaux_pixe,
                                     82: nbcanaux_pixe, 6: nbcanaux_rbs, 7: nbcanaux_rbs, 10: nbcanaux_gamma20, 11: nbcanaux_gamma70}
 
                         nbcanaux = switcher.get(num_line_adc)
@@ -1378,8 +1562,10 @@ class AGLAEfunction(object):
 
                         coord_x = data_array[indice_val_to_read[ADC_X, :]]  
                         coord_y = data_array[indice_val_to_read[ADC_Y, :]] 
-                        coord_x, coord_y ,error= AGLAEfunction.clean_coord(sizeX,sizeY,coord_x,coord_y,b_previous_find_x,previous_find_x) # del 
-                       
+                        coord_x, coord_y ,error, keep = AGLAEfunction.clean_coord(sizeX,sizeY,coord_x,coord_y,b_previous_find_x,previous_find_x) # del
+                        # Garde indice_val_to_read aligné sur coord_x / coord_y (même événement à la même position)
+                        indice_val_to_read = indice_val_to_read[:, keep]
+
                         #change_line = look_if_next_line(max_val_y_lue,y_max_current_scan) #True or False si Changement de Y sup.
                         
                         if coord_x[0] !=0 and change_line == False: # coord_X =0 anormal si changement de ligne je garde les zeros (Y max sert de delimiateteur et non X)
@@ -1388,7 +1574,9 @@ class AGLAEfunction(object):
                             x_zero_error = np.zeros((1, 1), dtype=np.uint32)
 
                         # Clean Coord_X quand coord_X =0 alors que X =0 ne doit pas exister dans ce Block de data_array
-                        if first_x_value !=0 and len(x_zero_error[0]) > 1: 
+                        # En fin de fichier, les X=0 peuvent être la dernière colonne réelle (scan décroissant) : on les garde
+                        if first_x_value !=0 and len(x_zero_error[0]) > 1 and not end_lst_file_found:
+                            indice_val_to_read = np.delete(indice_val_to_read, x_zero_error[0], axis=1)  # même suppression que coord_x
                             coord_x, coord_y, _1st_x_found, last_x_value = AGLAEfunction.clean_coordX_with_zero(coord_x, coord_y, x_zero_error, sizeX, sizeY, croissant, change_line, previous_find_x)
                             # coord_x = np.delete(coord_x, x_zero_error)
                             # coord_y = np.delete(coord_y, x_zero_error)
@@ -1419,12 +1607,11 @@ class AGLAEfunction(object):
                         if change_line == False:
                             fin_lst = look_if_end_lst(max_val_y_lue,sizeY,val_x_fin_map,last_x_value)
                         elif change_line == True:
+                            fin_lst = False # change line -> fin lst impossible
                             if croissant:
                                 last_x_value = sizeX - 1
                             else:
                                 first_x_value = 0
-                        else:
-                            fin_lst = False # change line -> fin lst impossible
 
                        
                        # Dertermine la dernière valeur X
@@ -1442,6 +1629,14 @@ class AGLAEfunction(object):
                        
                         if end_lst_file_found == True or fin_lst == True:
                                  indice_last = len(coord_y) -1
+                                 # Fin de fichier : tous les événements restants sont gardés, il faut donc que la
+                                 # plage de l'histogramme couvre aussi la dernière colonne (même partielle)
+                                 if len(coord_x) > 0:
+                                     if croissant:
+                                         last_x_value = max(last_x_value, int(coord_x.max()))
+                                     else:
+                                         first_x_value = min(first_x_value, int(coord_x.min()))
+                                     columns = AGLAEfunction.get_colums_range(croissant, first_x_value, last_x_value)
                         else:
                             if columns == True and change_line == False: # plus de 1 colonne
                                 indice_last = AGLAEfunction.read_indice_max_x(croissant,coord_x,last_x_in_array)#,next_x_value[num_line_adc])
@@ -1468,21 +1663,22 @@ class AGLAEfunction(object):
                               if last_x_in_array == 25:
                                   last_x_in_array = 25
 
-                        max_data_array = indice_val_to_read[ADC_X, indice_last]
-                       
-                        try:
-                            val1 = int(indice_last)
-                        
-                        except (ValueError, TypeError):
-                                indice_last = len(coord_x) - 1
+                        # indice_last < 0 : aucun événement de cet ADC dans une colonne complète de ce bloc
+                        # (ils seront traités avec le bloc suivant)
+                        if indice_last < 0:
+                            continue
+                        indice_last = min(int(indice_last), len(coord_x) - 1)
+                        max_data_array = int(indice_val_to_read[ADC_X, indice_last])
 
-                        coord_x = coord_x[:indice_last]
-                        coord_y = coord_y[:indice_last]
+                        # indice_last est INCLUS : cet événement n'est pas relu au bloc suivant
+                        # (data_array_previous commence après son mot ADC)
+                        coord_x = coord_x[:indice_last + 1]
+                        coord_y = coord_y[:indice_last + 1]
 
-                        if max_data_array > min_last_pos_x_y_in_array: 
+                        if max_data_array > min_last_pos_x_y_in_array:
                             min_last_pos_x_y_in_array = max_data_array
 
-                        non_zero_indices = np.nonzero(indice_val_to_read[num_line_adc, :indice_last])
+                        non_zero_indices = np.nonzero(indice_val_to_read[num_line_adc, :indice_last + 1])
                         if len(non_zero_indices[0]) < 2:  # pas de valeur pour cet adc dans ce Block de Data Array
                             continue
 
@@ -1575,24 +1771,23 @@ class AGLAEfunction(object):
                         detector = ret_adc_name(num_line_adc)
                         if num_line_adc <= 4 :
                             data = cube_one_pass_pixe[num_line_adc]
-                            data2 = data.reshape(data.shape[0]//2, 2, data.shape[1]//2, 2,nbcanaux_pixe).sum(axis=(1, 3))
+                            # data2 = data.reshape(data.shape[0]//2, 2, data.shape[1]//2, 2,nbcanaux_pixe).sum(axis=(1, 3))
                         elif num_line_adc == 5 or num_line_adc == 6 or num_line_adc == 7:
                             data = cube_one_pass_rbs[num_line_adc-5]
-                            data2 = data.reshape(data.shape[0]//2, 2, data.shape[1]//2, 2,nbcanaux_rbs).sum(axis=(1, 3))
+                            # data2 = data.reshape(data.shape[0]//2, 2, data.shape[1]//2, 2,nbcanaux_rbs).sum(axis=(1, 3))
                         elif num_line_adc == 10:
                             data = cube_one_pass_gamma20[0]
-                            data2 = data.reshape(data.shape[0]//2, 2, data.shape[1]//2, 2,nbcanaux_gamma20).sum(axis=(1, 3))
+                            # data2 = data.reshape(data.shape[0]//2, 2, data.shape[1]//2, 2,nbcanaux_gamma20).sum(axis=(1, 3))
                         elif num_line_adc == 11:
                             data = cube_one_pass_gamma70[0]
-                            data2 = data.reshape(data.shape[0]//2, 2, data.shape[1]//2, 2,nbcanaux_gamma70).sum(axis=(1, 3))
+                            # data2 = data.reshape(data.shape[0]//2, 2, data.shape[1]//2, 2,nbcanaux_gamma70).sum(axis=(1, 3))
 
-                        mysum1 = np.sum(data2, axis=0)
-                        mysum1 = np.sum(mysum1, axis=0)  # Somme des lignes
-                        mysum1 = np.sum(mysum1, axis=0)  # Somme des lignes
-                        if mysum1 > 0:
-                            AGLAEfunction.feed_hdf5_map(data2, path_lst, detector, num_pass_y,bin_factor_x=bin_x,bin_factor_y=bin_y,dict_metadata_one_adc =_dict_adc_metadata_arr[num_line_adc])
-                        
-                    AGLAEfunction.create_combined_pixe(cube_one_pass_pixe,path_lst,num_pass_y,bin_factor_x=bin_x,bin_factor_y=bin_y,_dict_adc_metadata_arr=_dict_adc_metadata_arr)
+                        # Un détecteur déjà écrit l'est à chaque passe (même à zéro) pour garder l'alignement Y
+                        if data.any() or detector in detectors_written:
+                            AGLAEfunction.feed_hdf5_map(data, path_lst, detector, num_pass_y,bin_factor_x=bin_x,bin_factor_y=bin_y,dict_metadata_one_adc =_dict_adc_metadata_arr[num_line_adc])
+                            detectors_written.add(detector)
+
+                    AGLAEfunction.create_combined_pixe(cube_one_pass_pixe,path_lst,num_pass_y,bin_factor_x=bin_x,bin_factor_y=bin_y,_dict_adc_metadata_arr=_dict_adc_metadata_arr,written=detectors_written)
                     print('\n')
 
     def clean_coordX_with_zero(coord_x,coord_y,x_zero_error,sizeX,sizeY,croissant,change_line,previous_find_x):
@@ -1600,14 +1795,17 @@ class AGLAEfunction(object):
         coord_y = np.delete(coord_y, x_zero_error)
         first_x_value, last_x_value = AGLAEfunction.read_range_x(coord_x, croissant)
 
+        # Retour : last_x_value = borne HAUTE de l'histogramme (dans les deux sens de scan)
         if change_line== False:
             if croissant == True:
                 _1st_x_found = first_x_value
-                last_x_value = last_x_value -1 # ignore la derniere colonne dans ce scan 
-        
+                last_x_value = last_x_value -1 # ignore la derniere colonne dans ce scan
+
             else:
-                _1st_x_found = last_x_value
-                last_x_value = first_x_value + 1 ## ignore la derniere colonne dans ce scan  ''Changed
+                # Décroissant : la borne haute est le X le plus grand du bloc (début du bloc).
+                # La colonne partielle (fin du bloc) est déjà exclue par la borne basse first_x_value (= last_x_in_array).
+                # Avant : last_x_value = first_x_value + 1 -> borne haute = borne basse + 1, colonnes intermédiaires perdues.
+                _1st_x_found = first_x_value + 1
         else:
             if croissant == True:
                 last_x_value =  sizeX-1
@@ -2097,7 +2295,7 @@ def read_ascii_metadata(path_ascii_metafile:str):
     """Read metadata from GUPIX ASCII file"""
     t= 0
     dict_metadata_global = {}
-    dict_adc_metadata_arr = np.full((20), {})
+    dict_adc_metadata_arr = [{} for _ in range(20)]  # un dict distinct par ADC (np.full partagerait le même dict)
     dict_metadata = {}  
     end_adc = False
     indexadc = 0    
@@ -2319,6 +2517,20 @@ def gupix_metadata_acq_time_and_dose(path_ascii):
     return acq_time,real_dose
 
 
+def metadata_to_csv(metadata_dict, output_csv):
+    """Enregistre les métadonnées dans un fichier CSV."""
+    with open(output_csv, 'w', newline='') as csvfile:
+        writer = csv.writer(csvfile)
+        for key, value in metadata_dict.items():
+            writer.writerow([key, value])
+
+def metadata_array_to_csv(dict_adc_metadata_arr, output_csv):
+    """Enregistre les métadonnées dans un fichier CSV."""
+    with open(output_csv, 'w', newline='') as csvfile:
+        writer = csv.writer(csvfile)
+        for i, dict_adc_metadata in enumerate(dict_adc_metadata_arr):
+            for key, value in dict_adc_metadata.items():
+                writer.writerow([key, value])
 
 
 def main(self=None):
@@ -2333,7 +2545,7 @@ def main(self=None):
         print("Usage:  <arg1:Path of LST file> <arg2: type of extraction 'maps' or 'spectra'> <arg3:path of one ASCII spectra>")
         #_path_lst = "C:\\Data\\2025\\Yvan_IBIL\\lst\\20250630_0029_OBJ_SRV-VISHNU_IBA.lst"
         #_path_lst = "D:\\00_Data-2026\\Tipy\\20250303_0069_OBJ_TIPY_IBA.lst"
-        _path_lst = "C:\\Data\\2026\\20260414_DeTuCo\\20260414_0062_crosssectionelephtusk_DETUCO_IBA.lst"
+        _path_lst = "C:\\Data\\2026\\20260414_DeTuCo\\20260414_0008_OBJ_DETUCO_IBA.lst"
         _bin_x = 2
         _bin_y = 2
         #_path_lst =  "D:\\00_Data-2026\\marbre\\20260316_0011_A0-6-1MC_DEEPEN-DAP_IBA.lst"
@@ -2345,6 +2557,9 @@ def main(self=None):
         # _path_ascii = "C:\\Data\\2026\\Tranchant\\ascii\\20260302_0020_OBJ_PEAARL_IBA.x0"
         _fnct = "MAPS"
         #_fnct = "SPECTRA"
+    elif len(sys.argv) < 3:
+        print("Usage:  <arg1: type of extraction 'maps' or 'spectra'> <arg2: Path of LST file> [<arg3: path of one ASCII spectra>]")
+        return
     else:
         _fnct = str.upper(lst_arg[1])
         _path_lst = lst_arg[2]
@@ -2352,8 +2567,11 @@ def main(self=None):
         _bin_y = 1
 
 
-        if len(sys.argv) > 2: # En cas de cas MAPS pas d'argument 3
-            _path_ascii = lst_arg[3]
+        # arg3 (chemin d'un spectre ASCII) optionnel en MAPS : sert à trouver IBIL et le dossier de copie
+        _path_ascii = lst_arg[3] if len(lst_arg) > 3 else "NULL"
+        if _fnct == "SPECTRA" and _path_ascii == "NULL":
+            print("SPECTRA requires <arg3: path of one ASCII spectra>")
+            return
 
         #return
     #_fnct =str.upper("spectra")
@@ -2365,23 +2583,32 @@ def main(self=None):
     #_path_metafile = os.path.join(head_tail[0], head_tail[1].split(".")[0] + ".metafile") # Chemin du fichier de métadonnées
     #dict_adc_metadata_arr,dict_metadata_global = read_ascii_metadata(_path_metafile) # Lecture des métadonnées du fichier ASCII spectra
     dict_adc_metadata_arr,dict_metadata_global = AGLAEfunction.open_header_lst(_path_lst)
-    path_hdf5 = os.path.join(head_tail[0], head_tail[1].split(".")[0] + ".hdf5") # Chemin du fichier HDF5
-    hdf5_filename =AGLAEfunction.create_hdf5_filename(_path_lst) # Crée le nom du fichier HDF5 à partir du nom du fichier LST
+    # metadata_array_to_csv(dict_adc_metadata_arr, _path_lst.replace(".lst", "_metadata_array.csv"))
+    # metadata_to_csv(dict_metadata_global, _path_lst.replace(".lst", "_metadata_global.csv"))
     
+    # Chemin du fichier HDF5 des cartes (avec suffixe _Xn_Yn si binning)
+    path_hdf5 = AGLAEfunction.map_hdf5_filename(_path_lst, _bin_x, _bin_y)
+
     for arg in sys.argv[1:]:
         print(f"Argument: {arg}")
 
     if _fnct== "MAPS":
         #_config_adc = read_cfg_adc()
         AGLAEfunction.extract_lst_vector(_path_lst, dict_metadata_global, dict_adc_metadata_arr, bin_x=_bin_x, bin_y=_bin_y)
-        AGLAEfunction.write_hdf5_metadata(_path_lst, dict_metadata_global)
+        AGLAEfunction.write_hdf5_metadata(_path_lst, dict_metadata_global, bin_x=_bin_x, bin_y=_bin_y)
         ibil = False
         if _path_ascii != "NULL":
             ibil,path_edf = AGLAEfunction.search_ibil_folder(_path_ascii)
             if ibil == True:
-                AGLAEfunction.ibil_To_hdf5(path_edf,"IBIL",_path_lst,dict_adc_metadata_arr)
+                AGLAEfunction.ibil_To_hdf5(path_edf,"IBIL",_path_lst,dict_adc_metadata_arr, bin_x=_bin_x, bin_y=_bin_y)
 
-        AGLAEfunction.copy_hdf5_to_folder(path_hdf5,_path_ascii)
+            try:
+                AGLAEfunction.copy_hdf5_to_folder(path_hdf5,_path_ascii)
+            except Exception as e:
+                print(f"Error occurred while copying HDF5 file: {e}")
+        else:
+            print("No ASCII path given: HDF5 file not copied to HDF5_maps_files")
+            log.info("No ASCII path given: HDF5 not copied (%s)", path_hdf5)
     elif _fnct == "SPECTRA":
         AGLAEfunction.ascii_to_hdf5(_path_ascii,dict_metadata_global,dict_adc_metadata_arr)
         images_to_hdf5(_path_ascii,dict_metadata_global)
