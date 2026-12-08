@@ -33,6 +33,7 @@ import numpy as np
 import sys, os
 import shutil
 import threading
+import queue
 from datetime import datetime
 from time import perf_counter
 import configparser
@@ -77,6 +78,14 @@ log.addHandler(handler)
 class AGLAEfunction(object):
     """AGLAE conversion functions for handling HDF5 files and metadata."""
     _FILE_LOCK_1 = threading.Lock()
+    # Sommes PIXE combinées : n° (nom via ret_adc_name) -> (ADC à sommer, ADC dont on reprend les métadonnées)
+    # ADC PIXE : 0=X1, 1=X2, 2=X3, 3=X4, 4=X0
+    COMBINED_PIXE = {
+        134: ([0, 2, 3], 0),  # X1+X3+X4
+        13:  ([0, 2], 0),     # X1+X3
+        14:  ([0, 3], 0),     # X1+X4
+        34:  ([2, 3], 2),     # X3+X4
+    }
 
     def __init__(self):
         self.path_config_file = "config_lst2hdf5.ini"
@@ -291,41 +300,46 @@ class AGLAEfunction(object):
         """Ecrit (passe 0) ou ajoute (passes suivantes) la passe num_scan_y dans le dataset '<detector>/maps'.
         Si le détecteur n'a pas été écrit aux passes précédentes (aucun coup), les lignes manquantes
         sont remplies de zéros pour garder l'alignement Y."""
-        if dict_metadata_one_adc is None:
-            dict_metadata_one_adc = {}
         if bin_factor_x > 1 or bin_factor_y > 1:
            mydata = AGLAEfunction.binning(data= mydata, bin_x= bin_factor_x, bin_y= bin_factor_y)
         newdestfile = AGLAEfunction.map_hdf5_filename(Pathlst, bin_factor_x, bin_factor_y)
 
+        with h5py.File(newdestfile, 'a') as h5file:
+            AGLAEfunction.write_map_dataset(h5file, mydata, detector, num_scan_y, dict_metadata_one_adc)
+
+    @staticmethod
+    def write_map_dataset(h5file, mydata, detector, num_scan_y, dict_metadata_one_adc=None):
+        """Ecrit une passe (déjà binnée) dans '<detector>/maps' d'un fichier HDF5 déjà ouvert. Voir feed_hdf5_map."""
+        if dict_metadata_one_adc is None:
+            dict_metadata_one_adc = {}
         nb_rows = mydata.shape[0]
         rows_before = num_scan_y * nb_rows  # lignes déjà écrites par les passes précédentes
 
-        with h5py.File(newdestfile, 'a') as h5file:
-            group_name = detector
-            dset = h5file.get(f'{group_name}/maps')
+        group_name = detector
+        dset = h5file.get(f'{group_name}/maps')
 
-            append_ok = (num_scan_y != 0 and dset is not None
-                         and dset.shape[1:] == mydata.shape[1:]
-                         and dset.shape[0] <= rows_before)
-            if append_ok:
-                if dset.shape[0] < rows_before:
-                    log.warning("%s : passe(s) précédente(s) sans coups, %s ligne(s) remplie(s) de zéros",
-                                detector, rows_before - dset.shape[0])
-                dset.resize(rows_before + nb_rows, axis=0)  # zone ajoutée = fillvalue 0
-                dset[rows_before:, :, :] = mydata
-            else:
-                if num_scan_y != 0:
-                    log.warning("%s : absent des passes 0..%s, lignes précédentes remplies de zéros",
-                                detector, num_scan_y - 1)
-                if group_name in h5file:
-                    del h5file[group_name]  # dataset d'un ancien traitement
-                grp = h5file.require_group(group_name)
-                dset = grp.create_dataset('maps', shape=(rows_before + nb_rows,) + mydata.shape[1:],
-                                          dtype=np.uint32, maxshape=(None, None, None), chunks=True,
-                                          compression="gzip", compression_opts=4, fillvalue=0)
-                dset[rows_before:, :, :] = mydata
-                for exp_attr in dict_metadata_one_adc:
-                    dset.attrs[exp_attr] = dict_metadata_one_adc[exp_attr]
+        append_ok = (num_scan_y != 0 and dset is not None
+                     and dset.shape[1:] == mydata.shape[1:]
+                     and dset.shape[0] <= rows_before)
+        if append_ok:
+            if dset.shape[0] < rows_before:
+                log.warning("%s : passe(s) précédente(s) sans coups, %s ligne(s) remplie(s) de zéros",
+                            detector, rows_before - dset.shape[0])
+            dset.resize(rows_before + nb_rows, axis=0)  # zone ajoutée = fillvalue 0
+            dset[rows_before:, :, :] = mydata
+        else:
+            if num_scan_y != 0:
+                log.warning("%s : absent des passes 0..%s, lignes précédentes remplies de zéros",
+                            detector, num_scan_y - 1)
+            if group_name in h5file:
+                del h5file[group_name]  # dataset d'un ancien traitement
+            grp = h5file.require_group(group_name)
+            dset = grp.create_dataset('maps', shape=(rows_before + nb_rows,) + mydata.shape[1:],
+                                      dtype=np.uint32, maxshape=(None, None, None), chunks=True,
+                                      compression="gzip", compression_opts=4, fillvalue=0)
+            dset[rows_before:, :, :] = mydata
+            for exp_attr in dict_metadata_one_adc:
+                dset.attrs[exp_attr] = dict_metadata_one_adc[exp_attr]
 
 
     # def feed_hdf5_map(mydata, Pathlst, detector, num_scan_y, dict_metadata_one_adc):
@@ -391,14 +405,7 @@ class AGLAEfunction(object):
         written : ensemble des détecteurs déjà écrits (mis à jour ici)."""
         if written is None:
             written = set()
-        # num_det -> (index des cubes à sommer, index de l'ADC dont on reprend les métadonnées)
-        combinaisons = {
-            134: ([0, 2, 3], 0),  # X1+X3+X4
-            13:  ([0, 2], 0),     # X1+X3
-            14:  ([0, 3], 0),     # X1+X4
-            34:  ([2, 3], 2),     # X3+X4
-        }
-        for num_det, (indices, idx_meta) in combinaisons.items():
+        for num_det, (indices, idx_meta) in AGLAEfunction.COMBINED_PIXE.items():
             data = cube_one_pass_pixe[indices[0]].copy()
             for i in indices[1:]:
                 data += cube_one_pass_pixe[i]
@@ -1090,7 +1097,11 @@ class AGLAEfunction(object):
 
     LST_CHUNK_WORDS = 16_000_000      # mots de 16 bits lus à chaque bloc (32 Mo)
     PASS_SWITCH_MIN_EVENTS = 1000     # nb d'événements de la passe suivante pour valider un changement de passe
-    ADC_IGNORED = (1, 55)             # ADC jamais extraits (comportement historique : ADC 1 = X2 ignoré)
+    # ADC extractibles -> famille (donne le nb de canaux via [NB_CHANNEL] du .ini).
+    # Un ADC est extrait s'il a des événements dans le LST (le OFF du .ini n'est plus utilisé).
+    ADC_FAMILY = {0: "pixe", 1: "pixe", 2: "pixe", 3: "pixe", 4: "pixe",   # X1, X2, X3, X4, X0
+                  5: "rbs", 6: "rbs", 7: "rbs",                           # RBS, RBS135, RBS150
+                  10: "gamma20", 11: "gamma70"}
     _POPCOUNT16 = np.array([bin(i).count("1") for i in range(1 << 16)], dtype=np.int64)
 
     @staticmethod
@@ -1106,19 +1117,28 @@ class AGLAEfunction(object):
         raise ValueError(f"[LISTDATA] introuvable dans {path_lst}")
 
     @staticmethod
-    def accumulate_events(d, s, mask, x, y_local, adc_cube, sizeX):
+    def accumulate_events(d, s, mask, x, y, adc_cube, adc_nch, cube_shape, adc_counts):
         """Ajoute les événements (une seule passe) dans les cubes (Y, X, canaux) de chaque ADC.
-        d : données ; s : position des 0x8000 ; mask : mot ADC ; x, y_local : coordonnées dans la passe."""
+        d : données ; s : position des 0x8000 ; mask : mot ADC ; x, y : indices dans le cube (déjà binnés).
+        adc_nch : ADC extractibles -> nb de canaux. Le cube d'un ADC est créé à son premier événement.
+        adc_counts : nb d'événements par ADC (mis à jour)."""
+        if len(mask) == 0:
+            return
         popcount = AGLAEfunction._POPCOUNT16
-        for adc, cube in adc_cube.items():
-            has = ((mask >> adc) & 1).astype(bool)
-            if not has.any():
+        bits_presents = int(np.bitwise_or.reduce(mask))
+        for adc, nch in adc_nch.items():
+            if not (bits_presents >> adc) & 1:
                 continue
-            nch = cube.shape[2]
+            has = ((mask >> adc) & 1).astype(bool)
+            adc_counts[adc] = adc_counts.get(adc, 0) + int(has.sum())
+            cube = adc_cube.get(adc)
+            if cube is None:
+                cube = adc_cube[adc] = np.zeros(cube_shape + (nch,), dtype=np.uint32)
+            n_cols = cube.shape[1]
             pos = s[has] + popcount[mask[has] & ((2 << adc) - 1)]
             ch = d[pos].astype(np.int64) & (nch - 1)
             keep = ch != 0  # canal 0 ignoré (comme l'ancien code)
-            lin = (y_local[has][keep] * sizeX + x[has][keep]) * nch + ch[keep]
+            lin = (y[has][keep] * n_cols + x[has][keep]) * nch + ch[keep]
             flat = cube.reshape(-1)
             np.add(flat, np.bincount(lin, minlength=flat.size), out=flat, casting="unsafe")
 
@@ -1136,15 +1156,13 @@ class AGLAEfunction(object):
         _dict_channel_adc,_dict_config_mpawin_adc,_dict_combined_adc = read_cfg_adc(resource_path("config_lst2hdf5.ini"))
         log.info("adc channel config readed : %s ",_dict_channel_adc)
 
+        # Le .ini ne sert qu'à trouver les ADC des coordonnées ; les détecteurs sont déduits des données
         ADC_X = ADC_Y = None
-        array_adc = []
         for key, value in _dict_config_mpawin_adc.items():
             if str.upper(value) == "COORD_X":
                 ADC_X = int(key)
             elif str.upper(value) == "COORD_Y":
                 ADC_Y = int(key)
-            elif str.upper(value) != "OFF":
-                array_adc.append(int(key))
         if ADC_X is None or ADC_Y is None:
             raise ValueError("COORD_X et COORD_Y doivent être définis dans [CFG_MPAWIN]")
 
@@ -1160,46 +1178,82 @@ class AGLAEfunction(object):
         print("map size = ", sizeX, "x", sizeY, " passes:", nb_pass_y, " lignes/passe:", nb_column)
         log.info(" Map size X : %s, Map size Y : %s, passes : %s, lignes/passe : %s", sizeX, sizeY, nb_pass_y, nb_column)
 
-        # --- Cubes d'une passe (même organisation que l'ancien code, utilisée par create_combined_pixe)
-        nbcanaux_pixe = int(_dict_channel_adc['pixe'])
-        nbcanaux_rbs = int(_dict_channel_adc['rbs'])
-        nbcanaux_gamma20 = int(_dict_channel_adc['gamma20'])
-        nbcanaux_gamma70 = int(_dict_channel_adc['gamma70'])
-        cube_pixe = np.zeros((5, nb_column, sizeX, nbcanaux_pixe), dtype=np.uint32)   # X1, X2, X3, X4, X0
-        cube_rbs = np.zeros((3, nb_column, sizeX, nbcanaux_rbs), dtype=np.uint32)     # RBS, RBS135, RBS150
-        cube_gamma20 = np.zeros((nb_column, sizeX, nbcanaux_gamma20), dtype=np.uint32)
-        cube_gamma70 = np.zeros((nb_column, sizeX, nbcanaux_gamma70), dtype=np.uint32)
+        # --- Cubes d'une passe, directement binnés : (lignes/bin_y, colonnes/bin_x, canaux)
+        # Lignes / colonnes en trop si non divisible : ignorées (comme la fonction binning)
+        bin_x, bin_y = max(1, int(bin_x)), max(1, int(bin_y))
+        rows_bin, cols_bin = nb_column // bin_y, sizeX // bin_x
+        if nb_column % bin_y or sizeX % bin_x:
+            log.warning("Binning X%s Y%s : %s ligne(s)/passe et %s colonne(s) ignorée(s) (non divisible)",
+                        bin_x, bin_y, nb_column % bin_y, sizeX % bin_x)
+        nb_canaux = {"pixe": int(_dict_channel_adc['pixe']), "rbs": int(_dict_channel_adc['rbs']),
+                     "gamma20": int(_dict_channel_adc['gamma20']), "gamma70": int(_dict_channel_adc['gamma70'])}
 
-        adc_cube = {}  # ADC -> cube de la passe
-        for adc in array_adc:
-            if adc in AGLAEfunction.ADC_IGNORED:
-                continue
-            if adc <= 4:
-                adc_cube[adc] = cube_pixe[adc]
-            elif adc <= 7:
-                adc_cube[adc] = cube_rbs[adc - 5]
-            elif adc == 10:
-                adc_cube[adc] = cube_gamma20
-            elif adc == 11:
-                adc_cube[adc] = cube_gamma70
-            else:
-                log.warning("ADC %s non géré : ignoré", adc)
-        print("ADC used :", sorted(adc_cube))
+        # ADC extractibles (hors coordonnées) -> nb de canaux
+        adc_nch = {adc: nb_canaux[famille] for adc, famille in AGLAEfunction.ADC_FAMILY.items()
+                   if adc not in (ADC_X, ADC_Y)}
+        adc_cube = {}     # ADC -> cube de la passe, créé au premier événement de l'ADC
+        adc_counts = {}   # ADC -> nb d'événements
+        bits_vus = 0      # tous les bits ADC rencontrés dans le fichier
 
         detectors_written = set()  # détecteurs déjà écrits (écrits ensuite à chaque passe, même à zéro)
+        combined_actifs = []       # sommes combinées retenues (décidé à la 1re passe écrite)
+        path_hdf5 = AGLAEfunction.map_hdf5_filename(path_lst, bin_x, bin_y)
+        h5out = h5py.File(path_hdf5, 'a')   # ouvert une seule fois pour toute l'extraction
+
+        def write_cubes(num_pass, cubes):
+            """Ecrit une passe (cubes + sommes PIXE combinées) dans le HDF5. Exécuté dans le thread d'écriture."""
+            def write(detector, data, metadata):
+                if detector in detectors_written or data.any():
+                    AGLAEfunction.write_map_dataset(h5out, data, detector, num_pass, metadata)
+                    detectors_written.add(detector)
+
+            if not detectors_written and not combined_actifs:
+                # 1re passe écrite : une somme combinée n'est gardée que si TOUS ses détecteurs ont des données
+                actifs = {adc for adc, cube in cubes.items() if cube.any()}
+                for num_det, (indices, _) in AGLAEfunction.COMBINED_PIXE.items():
+                    if all(i in actifs for i in indices):
+                        combined_actifs.append(num_det)
+                    else:
+                        log.info("Somme %s non écrite : détecteur(s) %s sans données", ret_adc_name(num_det),
+                                 [ret_adc_name(i) for i in indices if i not in actifs])
+
+            for adc, cube in cubes.items():
+                write(ret_adc_name(adc), cube, _dict_adc_metadata_arr[adc])
+            for num_det in combined_actifs:
+                indices, idx_meta = AGLAEfunction.COMBINED_PIXE[num_det]
+                parts = [cubes[i] for i in indices]
+                data = parts[0].copy()
+                for part in parts[1:]:
+                    data += part
+                write(ret_adc_name(num_det), data, _dict_adc_metadata_arr[idx_meta])
+
+        # Thread d'écriture : la compression HDF5 d'une passe se fait pendant le décodage de la suivante.
+        # File limitée à 1 passe en attente (mémoire bornée) ; seul ce thread utilise h5out.
+        write_queue = queue.Queue(maxsize=1)
+        writer_errors = []
+
+        def writer():
+            while True:
+                item = write_queue.get()
+                if item is None:
+                    return
+                if writer_errors:
+                    continue   # après une erreur : on vide la file sans écrire
+                try:
+                    write_cubes(*item)
+                except Exception as e:
+                    log.exception("Erreur d'écriture HDF5 (passe %s)", item[0])
+                    writer_errors.append(e)
+
+        writer_thread = threading.Thread(target=writer, name="hdf5-writer", daemon=True)
 
         def write_pass(num_pass):
-            """Ecrit la passe dans le HDF5 puis remet les cubes à zéro."""
-            for adc, cube in adc_cube.items():
-                detector = ret_adc_name(adc)
-                if cube.any() or detector in detectors_written:
-                    AGLAEfunction.feed_hdf5_map(cube, path_lst, detector, num_pass, bin_factor_x=bin_x, bin_factor_y=bin_y,
-                                                dict_metadata_one_adc=_dict_adc_metadata_arr[adc])
-                    detectors_written.add(detector)
-            AGLAEfunction.create_combined_pixe(cube_pixe, path_lst, num_pass, bin_factor_x=bin_x, bin_factor_y=bin_y,
-                                               _dict_adc_metadata_arr=_dict_adc_metadata_arr, written=detectors_written)
-            for c in (cube_pixe, cube_rbs, cube_gamma20, cube_gamma70):
-                c.fill(0)
+            """Envoie la passe au thread d'écriture et repart avec des cubes vides."""
+            if writer_errors:
+                raise writer_errors[0]
+            write_queue.put((num_pass, dict(adc_cube)))
+            for adc in adc_cube:
+                adc_cube[adc] = np.zeros_like(adc_cube[adc])
 
         # --- Lecture des données
         popcount = AGLAEfunction._POPCOUNT16
@@ -1215,88 +1269,111 @@ class AGLAEfunction(object):
         carry = np.empty(0, dtype=np.uint16)
         print(f"1 // {nb_pass_y}")
 
-        with open(path_lst, "rb") as file_lst:
-            file_lst.seek(data_offset)
-            fin = False
-            while not fin and cur_pass < nb_pass_y:
-                raw = np.fromfile(file_lst, dtype=np.uint16, count=chunk_words)
-                nb_read += 2 * len(raw)
-                fin = len(raw) < chunk_words
-                d = np.concatenate((carry, raw[raw != 0xFFFF]))
-                carry = np.empty(0, dtype=np.uint16)
+        with h5out, open(path_lst, "rb") as file_lst:   # h5out fermé à la fin, même en cas d'erreur
+            writer_thread.start()
+            try:
+                file_lst.seek(data_offset)
+                fin = False
+                while not fin and cur_pass < nb_pass_y:
+                    raw = np.fromfile(file_lst, dtype=np.uint16, count=chunk_words)
+                    nb_read += 2 * len(raw)
+                    fin = len(raw) < chunk_words
+                    d = np.concatenate((carry, raw[raw != 0xFFFF]))
+                    carry = np.empty(0, dtype=np.uint16)
 
-                # Repère les événements : mot ADC juste avant chaque 0x8000
-                s = np.flatnonzero(d == 0x8000)
-                s = s[s > 0]
-                if not fin and len(s):
-                    carry = d[s[-1] - 1:]   # dernier événement peut-être incomplet -> relu au bloc suivant
-                    s = s[:-1]
-                mask = d[s - 1].astype(np.int64)
-                complete = s + popcount[mask] < len(d)
-                has_xy = ((mask >> ADC_X) & 1).astype(bool) & ((mask >> ADC_Y) & 1).astype(bool)
-                s, mask = s[complete & has_xy], mask[complete & has_xy]
+                    # Repère les événements : mot ADC juste avant chaque 0x8000
+                    s = np.flatnonzero(d == 0x8000)
+                    s = s[s > 0]
+                    if not fin and len(s):
+                        carry = d[s[-1] - 1:]   # dernier événement peut-être incomplet -> relu au bloc suivant
+                        s = s[:-1]
+                    mask = d[s - 1].astype(np.int64)
+                    complete = s + popcount[mask] < len(d)
+                    has_xy = ((mask >> ADC_X) & 1).astype(bool) & ((mask >> ADC_Y) & 1).astype(bool)
+                    s, mask = s[complete & has_xy], mask[complete & has_xy]
+                    if len(mask):
+                        bits_vus |= int(np.bitwise_or.reduce(mask))
 
-                # Coordonnées de chaque événement
-                x = d[s + popcount[mask & ((2 << ADC_X) - 1)]].astype(np.int64) & max_x
-                y = d[s + popcount[mask & ((2 << ADC_Y) - 1)]].astype(np.int64) & max_y
-                in_map = (x < sizeX) & (y < nb_pass_y * nb_column)
-                n_evt += len(s)
-                n_evt_out += int((~in_map).sum())
-                s, mask, x, y = s[in_map], mask[in_map], x[in_map], y[in_map]
-                p = y // nb_column   # passe de chaque événement
+                    # Coordonnées de chaque événement
+                    x = d[s + popcount[mask & ((2 << ADC_X) - 1)]].astype(np.int64) & max_x
+                    y = d[s + popcount[mask & ((2 << ADC_Y) - 1)]].astype(np.int64) & max_y
+                    in_map = (x < sizeX) & (y < nb_pass_y * nb_column)
+                    n_evt += len(s)
+                    n_evt_out += int((~in_map).sum())
+                    s, mask, x, y = s[in_map], mask[in_map], x[in_map], y[in_map]
+                    p = y // nb_column   # passe de chaque événement
 
-                # Découpe le bloc par passe (les événements sont dans l'ordre du balayage)
-                i0 = 0
-                while True:
-                    pe = p[i0:]
-                    # Point de changement de passe T : sépare au mieux "passe courante avant T" et
-                    # "passe supérieure à partir de T". Un événement isolé (Y aberrant ou en retard),
-                    # d'un côté comme de l'autre, ne déplace pas T.
-                    is_cur = pe == cur_pass
-                    is_ahead = pe > cur_pass
-                    n_ahead = int(is_ahead.sum())
-                    if n_ahead == 0:
-                        T = len(pe)
-                    else:
-                        c_cur = np.concatenate(([0], np.cumsum(is_cur)))       # nb passe courante avant T
-                        c_ahead = np.concatenate(([0], np.cumsum(is_ahead)))   # nb passe supérieure avant T
-                        T = int(np.argmax(c_cur + (n_ahead - c_ahead)))
+                    # Découpe le bloc par passe (les événements sont dans l'ordre du balayage)
+                    i0 = 0
+                    while True:
+                        pe = p[i0:]
+                        # Point de changement de passe T : sépare au mieux "passe courante avant T" et
+                        # "passe supérieure à partir de T". Un événement isolé (Y aberrant ou en retard),
+                        # d'un côté comme de l'autre, ne déplace pas T.
+                        is_cur = pe == cur_pass
+                        is_ahead = pe > cur_pass
+                        n_ahead = int(is_ahead.sum())
+                        if n_ahead == 0:
+                            T = len(pe)
+                        else:
+                            c_cur = np.concatenate(([0], np.cumsum(is_cur)))       # nb passe courante avant T
+                            c_ahead = np.concatenate(([0], np.cumsum(is_ahead)))   # nb passe supérieure avant T
+                            T = int(np.argmax(c_cur + (n_ahead - c_ahead)))
 
-                    seg = slice(i0, i0 + T)
-                    in_pass = p[seg] == cur_pass
-                    n_evt_rejected += int((~in_pass).sum())
-                    AGLAEfunction.accumulate_events(d, s[seg][in_pass], mask[seg][in_pass], x[seg][in_pass],
-                                                    y[seg][in_pass] - cur_pass * nb_column, adc_cube, sizeX)
-                    if T == len(pe):
-                        break
-                    if len(pe) - T < AGLAEfunction.PASS_SWITCH_MIN_EVENTS and not fin:
-                        carry = d[s[i0 + T] - 1:]   # changement de passe pas encore confirmé : relu au bloc suivant
-                        break
-                    # Nouvelle passe = passe la plus fréquente juste après T
-                    p_next = pe[T:T + 2000]
-                    p_next = p_next[p_next > cur_pass]
-                    if len(p_next) == 0:   # ne restent que des événements de passes déjà écrites
-                        n_evt_rejected += len(pe) - T
-                        break
-                    new_pass = int(np.bincount(p_next).argmax())
+                        seg = slice(i0, i0 + T)
+                        in_pass = p[seg] == cur_pass
+                        n_evt_rejected += int((~in_pass).sum())
+                        # Coordonnées binnées dans la passe ; hors cube = lignes/colonnes ignorées par le binning
+                        xb = x[seg][in_pass] // bin_x
+                        yb = (y[seg][in_pass] - cur_pass * nb_column) // bin_y
+                        in_cube = (xb < cols_bin) & (yb < rows_bin)
+                        AGLAEfunction.accumulate_events(d, s[seg][in_pass][in_cube], mask[seg][in_pass][in_cube],
+                                                        xb[in_cube], yb[in_cube], adc_cube, adc_nch,
+                                                        (rows_bin, cols_bin), adc_counts)
+                        if T == len(pe):
+                            break
+                        if len(pe) - T < AGLAEfunction.PASS_SWITCH_MIN_EVENTS and not fin:
+                            carry = d[s[i0 + T] - 1:]   # changement de passe pas encore confirmé : relu au bloc suivant
+                            break
+                        # Nouvelle passe = passe la plus fréquente juste après T
+                        p_next = pe[T:T + 2000]
+                        p_next = p_next[p_next > cur_pass]
+                        if len(p_next) == 0:   # ne restent que des événements de passes déjà écrites
+                            n_evt_rejected += len(pe) - T
+                            break
+                        new_pass = int(np.bincount(p_next).argmax())
 
-                    progress = int(nb_read / size_data * 100)
-                    print(f"progress: {progress} %")
-                    log.info("Line %s / %s written, progress: %s%%", cur_pass, nb_pass_y - 1, progress)
-                    write_pass(cur_pass)
-                    for q in range(cur_pass + 1, new_pass):
-                        log.warning("Passe %s sans événement : écrite à zéro", q)
-                        write_pass(q)
-                    cur_pass = new_pass
-                    print(f"{cur_pass + 1} // {nb_pass_y}")
-                    i0 += T
+                        progress = int(nb_read / size_data * 100)
+                        print(f"progress: {progress} %")
+                        log.info("Line %s / %s written, progress: %s%%", cur_pass, nb_pass_y - 1, progress)
+                        write_pass(cur_pass)
+                        for q in range(cur_pass + 1, new_pass):
+                            log.warning("Passe %s sans événement : écrite à zéro", q)
+                            write_pass(q)
+                        cur_pass = new_pass
+                        print(f"{cur_pass + 1} // {nb_pass_y}")
+                        i0 += T
 
-        if fin:
-            print("\n End LST file found")
-            log.info("End LST file found at read total : %s / %s ", nb_read, size_data)
-        if cur_pass < nb_pass_y:
-            write_pass(cur_pass)   # dernière passe (éventuellement incomplète si l'acquisition a été arrêtée)
-            log.info("Line %s / %s written (last)", cur_pass, nb_pass_y - 1)
+                if fin:
+                    print("\n End LST file found")
+                    log.info("End LST file found at read total : %s / %s ", nb_read, size_data)
+                if cur_pass < nb_pass_y:
+                    write_pass(cur_pass)   # dernière passe (éventuellement incomplète si l'acquisition a été arrêtée)
+                    log.info("Line %s / %s written (last)", cur_pass, nb_pass_y - 1)
+            finally:
+                write_queue.put(None)   # fin du thread d'écriture (après les passes en attente)
+                writer_thread.join()
+        if writer_errors:
+            raise writer_errors[0]
+
+        # Bilan des détecteurs trouvés dans les données
+        detectes = ", ".join(f"{ret_adc_name(adc)} (ADC {adc}) : {adc_counts[adc]}" for adc in sorted(adc_counts))
+        print("Détecteurs avec données :", detectes)
+        log.info("Détecteurs avec données : %s", detectes)
+        for bit in range(16):
+            if (bits_vus >> bit) & 1 and bit not in (ADC_X, ADC_Y) and bit not in adc_nch:
+                log.warning("ADC %s : événements présents mais non extrait (ADC ignoré ou non géré)", bit)
+                print(f"ATTENTION : ADC {bit} a des événements mais n'est pas extrait")
 
         msg = (f"Evénements : {n_evt} | hors carte : {n_evt_out} | rejetés (Y hors passe) : {n_evt_rejected} | "
                f"passes écrites : {min(cur_pass + 1, nb_pass_y)} / {nb_pass_y} | {perf_counter() - t_start:.1f} s")
