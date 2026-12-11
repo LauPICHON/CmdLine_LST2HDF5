@@ -547,7 +547,10 @@ class AGLAEfunction(object):
     # La valeur de l'ADC b est à : position(0x8000) + nb de bits actifs du mot ADC parmi les bits 0..b
     # Chaque événement porte ses propres X (COORD_X) et Y (COORD_Y) : pas besoin de chercher les colonnes.
 
-    LST_CHUNK_WORDS = 16_000_000      # mots de 16 bits lus à chaque bloc (32 Mo)
+    LST_CHUNK_WORDS = 16_000_000      # mots de 16 bits lus à chaque bloc (32 Mo, nb pair : garde l'alignement 32 bits)
+    # Top d'horloge MPAWIN (1 par seconde) : mot de 32 bits [mot bas >= 0xF000][0x4000], aligné sur 32 bits.
+    # Leur nombre donne le temps réel d'acquisition (le LST ne contient pas le live time).
+    TIMER_WORD = 0x4000
     PASS_SWITCH_MIN_EVENTS = 1000     # nb d'événements de la passe suivante pour valider un changement de passe
     # ADC extractibles -> famille (donne le nb de canaux via [NB_CHANNEL] du .ini).
     # Un ADC est extrait s'il a des événements dans le LST (le OFF du .ini n'est plus utilisé).
@@ -718,6 +721,7 @@ class AGLAEfunction(object):
         cur_pass = 0
         nb_read = 0
         n_evt = n_evt_out = n_evt_rejected = 0
+        n_ticks = 0       # tops d'horloge (secondes)
         carry = np.empty(0, dtype=np.uint16)
         print(f"1 // {nb_pass_y}")
 
@@ -730,6 +734,8 @@ class AGLAEfunction(object):
                     raw = np.fromfile(file_lst, dtype=np.uint16, count=chunk_words)
                     nb_read += 2 * len(raw)
                     fin = len(raw) < chunk_words
+                    pairs = raw[:len(raw) // 2 * 2]   # bloc pair -> mots bas aux index pairs, hauts aux impairs
+                    n_ticks += int(np.count_nonzero((pairs[1::2] == AGLAEfunction.TIMER_WORD) & (pairs[0::2] >= 0xF000)))
                     d = np.concatenate((carry, raw[raw != 0xFFFF]))
                     carry = np.empty(0, dtype=np.uint16)
 
@@ -827,7 +833,11 @@ class AGLAEfunction(object):
                 log.warning("ADC %s : événements présents mais non extrait (ADC ignoré ou non géré)", bit)
                 print(f"ATTENTION : ADC {bit} a des événements mais n'est pas extrait")
 
+        # Temps réel d'acquisition = nb de tops d'horloge ; écrit dans les attributs globaux par write_hdf5_metadata
+        dict_para_global["acquisition time (sec.)"] = n_ticks
+        log.info("Temps d'acquisition (tops d'horloge du LST) : %s s", n_ticks)
         msg = (f"Evénements : {n_evt} | hors carte : {n_evt_out} | rejetés (Y hors passe) : {n_evt_rejected} | "
+               f"temps d'acquisition : {n_ticks} s | "
                f"passes écrites : {min(cur_pass + 1, nb_pass_y)} / {nb_pass_y} | {perf_counter() - t_start:.1f} s")
         print(msg)
         log.info(msg)
